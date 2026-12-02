@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { createGame, act, forfeit, view, newDeck, type Game, type Grid } from '../src/game.ts';
+import { createGame, act, forfeit, view, newDeck, STALEMATE_ROUNDS, type Game, type Grid } from '../src/game.ts';
 
 // Build a game in play phase. layouts: per player, 6 ids, front row first; 'K' = that player's King.
 function game(...layouts: string[][]) {
@@ -173,4 +173,38 @@ test('a view carries the log tail and where it starts', () => {
   assert.equal(v.logStart + v.log.length, 32);
   assert.ok(v.log.length < 32, 'the view trims the log');
   assert.deepEqual(v.log.at(-1), g.log.at(-1));
+});
+
+// Both players skip both halves of each turn until the game ends or `turns` turns pass.
+function skipTurns(g: Game, turns: number) {
+  for (let i = 0; i < turns && g.phase === 'play'; i++) { skip(g, g.players[g.turn].id); skip(g, g.players[g.turn].id); }
+}
+
+test('a stalemate ends the game: the most cards left wins, then the highest card value', () => {
+  const g = game(['9S', '7H', '2H', 'K', '3H', '4H'], ['9C', '5D', '2D', 'K', '8D', '3D']);
+  skipTurns(g, 2 * STALEMATE_ROUNDS - 1);
+  assert.equal(g.phase, 'play', 'not yet');
+  skipTurns(g, 1);
+  assert.equal(g.phase, 'over');
+  assert.equal(g.winner, 'p1', 'six cards each; 28 beats 26');
+  assert.deepEqual(g.log.at(-1), { type: 'stalemate', winner: 1 });
+});
+
+test('a kill restarts the stalemate count, and fewer cards loses it', () => {
+  const g = game(['9C', '7H', '2H', 'K', '3H', '4H'], ['9S', '5D', '2D', 'K', '8D', '3D']);
+  skipTurns(g, 2 * STALEMATE_ROUNDS - 3);
+  attack(g, 'p1', 1, 0, 1, 2); // one turn short of a stalemate, 5♦ (an Archer) kills 4♥ in the back row
+  skip(g, 'p1');
+  skipTurns(g, 2 * STALEMATE_ROUNDS - 2);
+  assert.equal(g.phase, 'play');
+  skipTurns(g, 1);
+  assert.equal(g.winner, 'p1');
+});
+
+test('a stalemate between equal layouts is a draw', () => {
+  const g = game(['2C', '3C', '4C', 'K', '5C', '6C'], ['2D', '3D', '4D', 'K', '5D', '6D']);
+  skipTurns(g, 2 * STALEMATE_ROUNDS);
+  assert.equal(g.phase, 'over');
+  assert.equal(g.winner, null);
+  assert.deepEqual(g.log.at(-1), { type: 'stalemate', winner: null });
 });

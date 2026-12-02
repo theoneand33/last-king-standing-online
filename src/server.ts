@@ -1,12 +1,13 @@
 // HTTP + Server-Sent Events game server. Clients POST actions and receive their
-// own filtered view of the room over an SSE stream. Rooms persist in SQLite.
+// own filtered view of the room over an SSE stream. Rooms persist in SQLite. AI seats move on a timer.
 import http from 'node:http';
 import { randomBytes } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { extname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
-import { createGame, act, forfeit, view, MIN_PLAYERS, MAX_PLAYERS, type Game, type GameView } from './game.ts';
+import { createGame, act, forfeit, view, waitingOn, MIN_PLAYERS, MAX_PLAYERS, type Game, type GameView } from './game.ts';
+import { botAction, LEVELS, type Level } from './bot.ts';
 
 const PUBLIC = new URL('../public/', import.meta.url);
 // The page and its bundle change with every deploy; card art and sounds don't, so browsers may keep them.
@@ -20,13 +21,16 @@ const FILES: Record<string, { type: string; cache?: string }> = {
 const IDLE_MS = 60 * 60 * 1000;
 const MAX_ROOMS = 1000; // room creation is open to anyone; caps memory and disk
 // Bump when the saved room shape changes: rooms saved in another shape are dropped on load.
-const SAVE_VERSION = 2;
+const SAVE_VERSION = 3;
+const BOT_MS = 900; // an AI seat's thinking pause, so people can follow its moves
 
-type Seat = { id: string; token: string; name: string; left: boolean };
+type Seat = { id: string; token: string; name: string; left: boolean; bot: Level | null };
 type Client = { res: http.ServerResponse; token: string };
-type Room = { id: string; name: string; max: number; players: Seat[]; game: Game | null; host: string | null; touched: number; clients: Set<Client> };
+// clients and botTimer live only in this process; everything else is saved.
+type Room = { id: string; name: string; max: number; players: Seat[]; game: Game | null; host: string | null; touched: number; clients: Set<Client>; botTimer: NodeJS.Timeout | null };
 export type RoomSummary = { id: string; name: string; max: number; status: Game['phase'] | 'lobby'; players: string[] };
-export type RoomView = { room: RoomSummary & { host: string | null }; you: string | null; game: GameView | null };
+export type SeatView = { id: string; name: string; bot: Level | null };
+export type RoomView = { room: RoomSummary & { host: string | null; seats: SeatView[] }; you: string | null; game: GameView | null };
 
 type Req = { body: Record<string, any>; req: http.IncomingMessage; res: http.ServerResponse };
 type InRoom = Req & { r: Room };
@@ -39,8 +43,8 @@ class HttpError extends Error {
 }
 const rid = (n: number) => randomBytes(n).toString('base64url');
 
-/** db: SQLite file path; ':memory:' (the default) keeps rooms only for this process. */
-export function createServer({ db: dbPath = ':memory:' } = {}) {
+/** db: SQLite file path; ':memory:' (the default) keeps rooms only for this process. botMs: an AI seat's pause before moving. */
+export function createServer({ db: dbPath = ':memory:', botMs = BOT_MS } = {}) {
   const db = new DatabaseSync(dbPath);
   db.exec('CREATE TABLE IF NOT EXISTS rooms (id TEXT PRIMARY KEY, data TEXT NOT NULL)');
   const upsert = db.prepare('INSERT INTO rooms (id, data) VALUES (?, ?) ON CONFLICT (id) DO UPDATE SET data = excluded.data');
@@ -49,9 +53,10 @@ export function createServer({ db: dbPath = ':memory:' } = {}) {
   const rooms = new Map<string, Room>();
   for (const row of db.prepare('SELECT id, data FROM rooms').all()) {
     const { v, ...data } = JSON.parse(row.data as string);
-    if (v === SAVE_VERSION) rooms.set(data.id, { ...data, clients: new Set() });
+    if (v === SAVE_VERSION) rooms.set(data.id, { ...data, clients: new Set(), botTimer: null });
     else remove.run(row.id as string);
   }
+  for (const r of rooms.values()) wakeBot(r);
 
   const summary = (r: Room): RoomSummary => ({
     id: r.id, name: r.name, max: r.max, status: r.game ? r.game.phase : 'lobby',
@@ -60,25 +65,56 @@ export function createServer({ db: dbPath = ':memory:' } = {}) {
 
   function roomView(r: Room, token: string): RoomView {
     const me = r.players.find((p) => p.token === token);
-    return { room: { ...summary(r), host: r.host }, you: me?.id ?? null, game: r.game ? view(r.game, me?.id) : null };
+    const seats = r.players.filter((p) => !p.left).map(({ id, name, bot }) => ({ id, name, bot }));
+    return { room: { ...summary(r), host: r.host, seats }, you: me?.id ?? null, game: r.game ? view(r.game, me?.id) : null };
   }
 
-  // Every change to a room goes through here: save it, then push each client its view.
+  // Every change a person makes goes through here. Only people keep a room from idling out, so AI seats can't keep a
+  // stuck game alive forever.
   function commit(r: Room) {
     r.touched = Date.now();
-    const { clients, ...data } = r;
+    publish(r);
+  }
+
+  // Save the room, push each client its view, and let an AI seat move if the game now waits on one.
+  function publish(r: Room) {
+    const { clients, botTimer, ...data } = r;
     upsert.run(r.id, JSON.stringify({ v: SAVE_VERSION, ...data }));
     for (const c of clients) c.res.write(`data: ${JSON.stringify(roomView(r, c.token))}\n\n`);
+    wakeBot(r);
+  }
+
+  // Any change restarts the pause, so the AI seats that move are always the ones the game waits on now.
+  // During setup they all lay out at once.
+  function wakeBot(r: Room) {
+    if (r.botTimer) clearTimeout(r.botTimer);
+    r.botTimer = null;
+    const g = r.game;
+    const bots = g ? r.players.filter((p) => p.bot && waitingOn(g).includes(p.id)) : [];
+    if (!g || !bots.length) return;
+    r.botTimer = setTimeout(() => {
+      r.botTimer = null;
+      for (const b of bots) {
+        // A timer has no route to answer with an error, and a throw here would stop every room on the server.
+        // A bot that can't move (an engine bug) forfeits instead, so its game goes on.
+        try { act(g, b.id, botAction(g, b.id, b.bot!)); } catch (e) {
+          console.error(`AI ${b.name} in room ${r.id} could not move:`, e);
+          forfeit(g, b.id);
+        }
+      }
+      publish(r);
+    }, botMs);
   }
 
   function drop(r: Room) {
+    if (r.botTimer) clearTimeout(r.botTimer);
     for (const c of r.clients) c.res.end();
     rooms.delete(r.id);
     remove.run(r.id);
   }
 
-  function addPlayer(r: Room, name: string) {
-    const p = { id: rid(6), token: rid(18), name, left: false };
+  function addPlayer(r: Room, name: string, bot: Level | null = null) {
+    const p = { id: rid(6), token: rid(18), name, left: false, bot };
     r.players.push(p);
     return p;
   }
@@ -89,7 +125,7 @@ export function createServer({ db: dbPath = ':memory:' } = {}) {
     'POST /api/rooms': ({ body }) => {
       if (rooms.size >= MAX_ROOMS) throw new Error('Too many rooms, try later');
       const max = Number.isInteger(body.max) && body.max >= MIN_PLAYERS && body.max <= MAX_PLAYERS ? body.max : 4;
-      const r: Room = { id: rid(6), name: text(body.room, 'Room'), max, players: [], game: null, clients: new Set(), host: null, touched: 0 };
+      const r: Room = { id: rid(6), name: text(body.room, 'Room'), max, players: [], game: null, clients: new Set(), botTimer: null, host: null, touched: 0 };
       const p = addPlayer(r, text(body.name, 'Player'));
       r.host = p.id;
       rooms.set(r.id, r);
@@ -106,6 +142,23 @@ export function createServer({ db: dbPath = ':memory:' } = {}) {
       const p = addPlayer(r, text(body.name, 'Player'));
       commit(r);
       return { room: r.id, token: p.token };
+    } },
+
+    'POST bot': { seat: true, run: ({ r, me, body }) => {
+      lobbyHost(r, me);
+      const level: Level = LEVELS.includes(body.level) ? body.level : fail(400, 'Pick easy, medium or hard');
+      if (r.players.length >= r.max) throw new Error('Room is full');
+      addPlayer(r, botName(r, level), level);
+      commit(r);
+      return {};
+    } },
+
+    'POST unbot': { seat: true, run: ({ r, me, body }) => {
+      lobbyHost(r, me);
+      const bot = r.players.find((p) => p.id === body.id && p.bot) ?? fail(400, 'No such AI player');
+      r.players.splice(r.players.indexOf(bot), 1);
+      commit(r);
+      return {};
     } },
 
     'GET events': { seat: true, run: ({ r, me, req, res }) => {
@@ -137,7 +190,7 @@ export function createServer({ db: dbPath = ':memory:' } = {}) {
         forfeit(r.game, me.id);
         me.left = true;
       } else r.players.splice(r.players.indexOf(me), 1);
-      if (r.host === me.id) r.host = r.players.find((p) => !p.left)?.id ?? null;
+      if (r.host === me.id) r.host = r.players.find((p) => !p.left && !p.bot)?.id ?? null; // a room with no people left closes
       if (!r.host) drop(r);
       else commit(r);
       return {};
@@ -178,11 +231,29 @@ export function createServer({ db: dbPath = ':memory:' } = {}) {
       if (Date.now() - r.touched > IDLE_MS) drop(r);
     }
   }, 25_000);
-  server.on('close', () => { clearInterval(timer); db.close(); });
+  server.on('close', () => {
+    clearInterval(timer);
+    for (const r of rooms.values()) if (r.botTimer) clearTimeout(r.botTimer);
+    db.close();
+  });
   return server;
 }
 
 function fail(status: number, message: string): never { throw new HttpError(status, message); }
+
+function lobbyHost(r: Room, me: Seat) {
+  if (me.id !== r.host) throw new Error('Only the host can change AI players');
+  if (r.game) throw new Error('Game already started');
+}
+
+// "Hard AI", then "Hard AI 2", "Hard AI 3"… so every seat reads apart.
+function botName(r: Room, level: Level) {
+  const base = `${level[0].toUpperCase()}${level.slice(1)} AI`;
+  const taken = new Set(r.players.map((p) => p.name));
+  let n = 1;
+  while (taken.has(n === 1 ? base : `${base} ${n}`)) n++;
+  return n === 1 ? base : `${base} ${n}`;
+}
 
 async function serveFile(res: http.ServerResponse, pathname: string) {
   const path = pathname === '/' ? '/index.html' : pathname;
