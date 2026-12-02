@@ -1,6 +1,6 @@
 import type { ComponentChildren } from 'preact';
 import { useState } from 'preact/hooks';
-import type { Action, Cell, GameView, LogEvent } from '../src/game.ts';
+import { STALEMATE_ROUNDS, type Action, type Cell, type GameView, type LogEvent } from '../src/game.ts';
 import { Card, cls, label, useCardMotion } from './card.tsx';
 import { Page } from './page.tsx';
 import { sfx } from './sfx.ts';
@@ -13,6 +13,7 @@ function describe(e: LogEvent, g: GameView) {
     case 'resurrect': return `${who(e.player)}'s ${label(e.healer)} resurrected ${label(e.card)} from ${label(e.from)}`;
     case 'swap': return `${who(e.player)} swapped ${label(e.a)} and ${label(e.b)}`;
     case 'out': return `${who(e.player)} is out`;
+    case 'stalemate': return `Stalemate: no kills for ${STALEMATE_ROUNDS} rounds. ${e.winner === null ? 'A draw' : `${who(e.winner)} wins with the most cards left`}`;
   }
 }
 
@@ -46,7 +47,9 @@ export function Play({ data, run, send, onLeave }: TableProps) {
   let banner: ComponentChildren = null;
   let status = turnName; // read out by the live region below
   if (g.phase === 'over') {
-    status = `${g.players.find((p) => p.id === g.winner)!.name} wins`;
+    const winner = g.players.find((p) => p.id === g.winner);
+    const byStalemate = g.log.at(-1)?.type === 'stalemate';
+    status = winner ? `${winner.name} wins${byStalemate ? ' on cards left' : ''}` : 'Stalemate: a draw';
     banner = <div class="dealer panel"><b>{status}</b><button id="leave2" class="btn gold" onClick={onLeave}>Back to games</button></div>;
   } else if (g.pending && g.pending.defender === meIdx) {
     const t = g.pending.target;

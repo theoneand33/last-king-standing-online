@@ -6,6 +6,9 @@ const SUITS = ['C', 'D', 'H', 'S'] as const; // ♣ Warrior, ♦ Archer, ♥ Hea
 export const MIN_PLAYERS = 2;
 export const MAX_PLAYERS = 10;
 const PER_DECK = 6; // a deck holds 4 aces + 2 jokers as Kings, and 48 cards deal 7 to 6 players
+// Some layouts leave no legal attack, so a game ends once every living player has had this many turns without a kill
+// or resurrection.
+export const STALEMATE_ROUNDS = 10;
 export const UNLIMITED = 99; // above any card value (max 13); survives JSON, unlike Infinity
 
 export type Suit = (typeof SUITS)[number];
@@ -38,15 +41,17 @@ export type LogEvent =
   | { type: 'kill'; player: number; card: CardName; kills: number; owner: number; victim: CardName }
   | { type: 'resurrect'; player: number; healer: CardName; card: CardName; from: CardName }
   | { type: 'swap'; player: number; a: CardName; b: CardName }
-  | { type: 'out'; player: number };
+  | { type: 'out'; player: number }
+  | { type: 'stalemate'; winner: number | null }; // null: a draw
 export type Pending = { attacker: { player: number; col: number }; target: Cell; defender: number; shields: number[] };
 export type Game = {
   phase: 'setup' | 'play' | 'over';
   turn: number; // seat index whose turn it is
   half: 'action' | 'swap';
   turnNo: number;
+  lastClash: number; // turnNo of the last kill or resurrection
   pending: Pending | null; // an attack waiting for the defender's shield decision
-  winner: string | null;
+  winner: string | null; // null once over: a stalemate draw
   log: LogEvent[];
   players: Player[];
 };
@@ -68,7 +73,7 @@ function fail(msg: string): never { throw new Error(msg); }
 const pos = (x: unknown, size: number, what: string) =>
   Number.isInteger(x) && (x as number) >= 0 && (x as number) < size ? (x as number) : fail(`Bad ${what}`);
 const emptyGrid = (): Grid => [[null, null, null], [null, null, null]];
-const cardsIn = (grid: Grid) => grid.flat().filter(Boolean);
+const cardsIn = (grid: Grid) => grid.flat().filter((c): c is Card => !!c);
 // Only called once play has started, when every living player has laid out.
 const gridOf = (p: Player) => p.grid ?? fail('Not laid out yet');
 
@@ -90,7 +95,7 @@ function kings(decks: number) {
   return [...all(SUITS.map((s) => 'A' + s), 'A'), ...all(['JK1', 'JK2'], 'JK')];
 }
 
-function shuffle<T>(a: T[]) {
+export function shuffle<T>(a: T[]) {
   for (let i = a.length - 1; i > 0; i--) {
     const j = Math.floor(Math.random() * (i + 1));
     [a[i], a[j]] = [a[j], a[i]];
@@ -118,6 +123,7 @@ export function createGame(players: { id: string; name: string }[], { deck }: { 
     turn: 0,
     half: 'action', // action → swap
     turnNo: 0,
+    lastClash: 0,
     pending: null,
     winner: null,
     log: [],
@@ -189,30 +195,44 @@ function startIfAllReady(g: Game) {
   return true;
 }
 
-function attack(g: Game, pi: number, a: Extract<Action, { type: 'attack' }>) {
+type Attack = Extract<Action, { type: 'attack' }>;
+
+/** Whether seat `pi` may make this attack, whoever's turn it is: the reason it may not, or the cells it involves
+ * and which ♠ could take the hit. Throws only on malformed input. Returning the reason keeps the AI's many probes cheap. */
+export function checkAttack(g: Game, pi: number, a: Attack) {
   const me = gridOf(g.players[pi]);
   const col = pos(a.col, 3, 'attacker');
-  const atk = me[0][col] ?? fail('No card there');
-  if (atk.suit === 'H') fail('Healers cannot attack');
-  if (atk.sick === g.turnNo) fail('A resurrected card acts from your next turn');
-
   const ti = pos(a.target?.player, g.players.length, 'target player');
-  const t = g.players[ti];
-  if (ti === pi || !t.alive) fail('Pick a living opponent');
-  const grid = gridOf(t);
   const tr = pos(a.target.row, 2, 'target row');
   const tc = pos(a.target.col, 3, 'target column');
-  const victim = grid[tr][tc] ?? fail('No card there');
+  const no = (error: string) => ({ error });
+
+  const atk = me[0][col];
+  if (!atk) return no('No card there');
+  if (atk.suit === 'H') return no('Healers cannot attack');
+  if (atk.sick === g.turnNo) return no('A resurrected card acts from your next turn');
+  const t = g.players[ti];
+  if (ti === pi || !t.alive) return no('Pick a living opponent');
+  const grid = gridOf(t);
+  const victim = grid[tr][tc];
+  if (!victim) return no('No card there');
 
   const backEmpty = grid[1].every((c) => !c);
   if (atk.suit === 'D') {
-    if (tr !== (backEmpty ? 0 : 1)) fail('Archers hit the back row (front only once it is empty)');
-  } else if (tr !== 0) fail('Only front-row targets');
-  if (value(victim) > atk.limit) fail(`Above this card's limit (${atk.limit})`);
+    if (tr !== (backEmpty ? 0 : 1)) return no('Archers hit the back row (front only once it is empty)');
+  } else if (tr !== 0) return no('Only front-row targets');
+  if (value(victim) > atk.limit) return no(`Above this card's limit (${atk.limit})`);
   if (victim.kingOf === t.id && cardsIn(grid).length > 1 && atk.stack.length < 3)
-    fail('The King is protected until its owner has no other cards, or you have 3+ kills');
+    return no('The King is protected until its owner has no other cards, or you have 3+ kills');
 
   const shields = [0, 1, 2].filter((c) => c !== tc && grid[tr][c]?.suit === 'S');
+  return { error: null, atk, col, ti, tr, tc, shields };
+}
+
+function attack(g: Game, pi: number, a: Attack) {
+  const check = checkAttack(g, pi, a);
+  if (check.error !== null) fail(check.error);
+  const { atk, col, ti, tr, tc, shields } = check;
   if (shields.length) {
     g.pending = { attacker: { player: pi, col }, target: { player: ti, row: tr, col: tc }, defender: ti, shields };
     return true;
@@ -238,6 +258,7 @@ function kill(g: Game, pi: number, atk: Card, ti: number, r: number, c: number) 
   victim.stack = []; // the victim's own kills leave the game
   atk.stack.push(victim);
   atk.limit = Math.min(atk.limit, value(victim) - 1);
+  g.lastClash = g.turnNo;
   g.log.push({ type: 'kill', player: pi, card: name(atk), kills: atk.stack.length, owner: ti, victim: name(victim) });
   if (victim.kingOf === t.id) eliminate(g, ti);
 }
@@ -261,6 +282,7 @@ function resurrect(g: Game, pi: number, a: Extract<Action, { type: 'resurrect' }
   grid[0][col] = back;
   holder.stack.push(healer);
   holder.limit = Math.min(holder.limit, value(healer) - 1);
+  g.lastClash = g.turnNo;
   g.log.push({ type: 'resurrect', player: pi, healer: name(healer), card: name(back), from: name(holder) });
 }
 
@@ -282,11 +304,27 @@ function eliminate(g: Game, ti: number) {
   t.grid = emptyGrid(); // remaining cards leave the game
   g.log.push({ type: 'out', player: ti });
   const alive = g.players.filter((p) => p.alive);
-  if (alive.length === 1) {
-    g.phase = 'over';
-    g.winner = alive[0].id;
-    g.pending = null;
-  }
+  if (alive.length === 1) end(g, alive[0].id);
+}
+
+function end(g: Game, winner: string | null) {
+  g.phase = 'over';
+  g.winner = winner;
+  g.pending = null;
+}
+
+// The player with the most cards left wins, then the highest total card value; still tied is a draw.
+function stalemate(g: Game) {
+  const standing = (p: Player) => {
+    const cards = cardsIn(gridOf(p));
+    return [cards.length, cards.reduce((s, c) => s + value(c), 0)];
+  };
+  const ranked = g.players.filter((p) => p.alive).map((p) => ({ p, s: standing(p) }))
+    .sort((a, b) => b.s[0] - a.s[0] || b.s[1] - a.s[1]);
+  const [top, next] = ranked;
+  const winner = top.s[0] === next.s[0] && top.s[1] === next.s[1] ? null : top.p;
+  g.log.push({ type: 'stalemate', winner: winner && g.players.indexOf(winner) });
+  end(g, winner?.id ?? null);
 }
 
 function advance(g: Game) {
@@ -299,6 +337,7 @@ function nextTurn(g: Game) {
   g.half = 'action';
   g.turnNo++;
   do g.turn = (g.turn + 1) % g.players.length; while (!g.players[g.turn].alive);
+  if (g.turnNo - g.lastClash >= STALEMATE_ROUNDS * g.players.filter((p) => p.alive).length) stalemate(g);
 }
 
 /** A player leaves: they are out. Keeps the game moving if it was waiting on them. */
@@ -312,6 +351,13 @@ export function forfeit(g: Game, playerId: string) {
   if (startIfAllReady(g)) return;
   if (wasTurn) nextTurn(g);
   else if (wasPending) advance(g); // the defender left: the attacker moves on to the swap half
+}
+
+/** The ids of the players the game is waiting on to act. */
+export function waitingOn(g: Game): string[] {
+  if (g.phase === 'setup') return g.players.filter((p) => p.alive && !p.ready).map((p) => p.id);
+  if (g.phase !== 'play') return [];
+  return [g.players[g.pending ? g.pending.defender : g.turn].id];
 }
 
 const LOG_TAIL = 30;

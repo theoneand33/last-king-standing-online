@@ -13,6 +13,7 @@ npm test         # type check + tests
 Rooms are saved to SQLite at `$DB_PATH` (default `lks.db`), so games survive a restart.
 
 Open the server URL, enter a name, create or join a room from the browser, and the host starts the game.
+In the lobby the host can fill any open seat with an easy, medium or hard AI player.
 
 ## Deploy (Coolify / Docker)
 
@@ -21,12 +22,13 @@ Use the `Dockerfile` build pack. The app listens on port 3000 and keeps its data
 ## Layout
 
 - `src/game.ts`: rules engine (pure state machine, server-authoritative).
+- `src/bot.ts`: AI players. Tries every move on a copy of the game; easy plays at random, medium for material, hard also guards its King.
 - `src/server.ts`: rooms / server browser over HTTP; each client gets its own filtered view over Server-Sent Events.
 - `client/`: Preact client, one file per screen (`browser`, `lobby`, `setup`, `play`) and the `App` in `main.tsx`; bundled by esbuild to `public/client.js`.
 - `public/index.html`: page and styles.
 - `public/sfx/`: sound effects, rendered from the SoundCraft session `assets/sfx/sfx.session` (one sound every 4 s) and played by `client/sfx.ts`.
 
-API: `GET /api/rooms`, `POST /api/rooms`, `POST /api/rooms/:id/{join,start,action,leave}` (with an `x-token` header),
+API: `GET /api/rooms`, `POST /api/rooms`, `POST /api/rooms/:id/{join,start,action,leave,bot,unbot}` (with an `x-token` header),
 `GET /api/rooms/:id/events?token=` (SSE).
 
 ## How the rules are read
@@ -40,4 +42,5 @@ Where the rules were ambiguous:
 - A resurrected card comes back with a fresh limit: its face number, doubled for ♣ (a King gets 1).
 - A resurrected enemy King is an ordinary card worth 1. It has no King protection and losing it eliminates nobody.
 - Leaving a game in progress forfeits: your King is treated as dead.
-- Rooms idle for an hour are dropped.
+- Stalemate: once every living player has had 10 turns with no kill or resurrection, the game ends. The player with the most cards left wins, then the highest total card value; a tie after that is a draw.
+- Rooms idle for an hour are dropped. Only people's moves count as activity, and a room closes once no people are left in it.

@@ -101,3 +101,45 @@ test('card images and sounds are cacheable', async (t) => {
   assert.equal(mp3.headers.get('cache-control'), 'public, max-age=86400');
   assert.equal((await fetch(`${base}/cards/nope.png`)).status, 404);
 });
+
+test('the host fills seats with AI players, who lay out and take their turns', async (t) => {
+  const { base, post } = await listen(t, { botMs: 0 });
+  const [, host] = await post('/api/rooms', { name: 'Ann', room: 'Bots', max: 4 });
+  const [, guest] = await post(`/api/rooms/${host.room}/join`, { name: 'Bob' });
+  assert.match((await post(`/api/rooms/${host.room}/bot`, { level: 'hard' }, guest.token))[1].error, /Only the host/);
+  assert.match((await post(`/api/rooms/${host.room}/bot`, { level: 'silly' }, host.token))[1].error, /easy, medium or hard/);
+  await post(`/api/rooms/${host.room}/leave`, {}, guest.token);
+  for (const level of ['easy', 'hard', 'hard']) assert.equal((await post(`/api/rooms/${host.room}/bot`, { level }, host.token))[0], 200);
+  assert.equal((await post(`/api/rooms/${host.room}/bot`, { level: 'easy' }, host.token))[1].error, 'Room is full');
+
+  const res = await fetch(`${base}/api/rooms/${host.room}/events?token=${host.token}`);
+  const reader = res.body!.getReader();
+  const next = async (): Promise<RoomView> => {
+    const { value } = await reader.read();
+    const events = new TextDecoder().decode(value).trim().split('\n\n');
+    return JSON.parse(events.at(-1)!.replace(/^data: /, ''));
+  };
+  let v = await next();
+  assert.deepEqual(v.room.seats.map((s) => [s.name, s.bot]), [['Ann', null], ['Easy AI', 'easy'], ['Hard AI', 'hard'], ['Hard AI 2', 'hard']]);
+  assert.match((await post(`/api/rooms/${host.room}/unbot`, { id: v.room.seats[0].id }, host.token))[1].error, /No such AI/, 'people are not AI seats');
+  assert.equal((await post(`/api/rooms/${host.room}/unbot`, { id: v.room.seats[3].id }, host.token))[0], 200);
+  v = await next();
+  assert.equal(v.room.seats.length, 3);
+
+  await post(`/api/rooms/${host.room}/start`, {}, host.token);
+  while (v.game?.phase !== 'setup') v = await next();
+  const me = v.game.players.find((p) => p.id === v.you)!;
+  const hand = me.hand as { id: string }[];
+  await post(`/api/rooms/${host.room}/action`, { action: { type: 'setup', discard: [hand[0].id, hand[1].id], layout: [me.king.id, ...hand.slice(2).map((c) => c.id)] } }, host.token);
+  while (v.game?.phase === 'setup') v = await next();
+  assert.ok(v.game!.players.every((p) => p.ready), 'the AI players laid out');
+  // Ann skips her turn; both AI players then move until it is her turn again.
+  await post(`/api/rooms/${host.room}/action`, { action: { type: 'skip' } }, host.token);
+  await post(`/api/rooms/${host.room}/action`, { action: { type: 'skip' } }, host.token);
+  while (v.game!.phase === 'play' && (v.game!.turnNo < 3 || v.game!.pending)) v = await next();
+  assert.ok(v.game!.turnNo >= 3 || v.game!.phase === 'over', 'the AI players took their turns');
+  await reader.cancel();
+
+  await post(`/api/rooms/${host.room}/leave`, {}, host.token);
+  assert.deepEqual(await fetch(`${base}/api/rooms`).then((r) => r.json()), [], 'a room with only AI players left closes');
+});
